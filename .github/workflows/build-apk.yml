@@ -21,12 +21,14 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Generate Android scaffold and write source files
+      - name: Generate project and write all source files
         run: |
           flutter create --org com.example --project-name phone_bench --platforms=android /tmp/scaffold
           cp -r /tmp/scaffold/android .
 
           mkdir -p lib/src/benchmark lib/src/ui shaders
+          mkdir -p android/app/src/main/kotlin/com/example/phone_bench
+          mkdir -p android/app/src/main/res/layout android/app/src/main/res/xml android/app/src/main/res/drawable
 
           cat << 'FILE_EOF' > pubspec.yaml
           name: phone_bench
@@ -49,6 +51,630 @@ jobs:
             uses-material-design: true
             shaders:
               - shaders/gpu_bench.frag
+          FILE_EOF
+
+          cat << 'FILE_EOF' > android/app/src/main/AndroidManifest.xml
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:label="手机性能检测"
+                  android:name="${applicationName}"
+                  android:icon="@mipmap/ic_launcher">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTop"
+                      android:taskAffinity=""
+                      android:theme="@style/LaunchTheme"
+                      android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+                      android:hardwareAccelerated="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <meta-data
+                        android:name="io.flutter.embedding.android.NormalTheme"
+                        android:resource="@style/NormalTheme"
+                        />
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".MonitorService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="realtime_performance_monitor" />
+                  </service>
+
+                  <receiver
+                      android:name=".PhoneBenchWidgetProvider"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                          <action android:name="com.example.phone_bench.ACTION_WIDGET_UPDATE" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.appwidget.provider"
+                          android:resource="@xml/phone_bench_widget_info" />
+                  </receiver>
+
+                  <meta-data
+                      android:name="flutterEmbedding"
+                      android:value="2" />
+              </application>
+          </manifest>
+          FILE_EOF
+
+          cat << 'FILE_EOF' > android/app/src/main/res/drawable/widget_bg.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="#E61A1D23" />
+              <corners android:radius="16dp" />
+              <stroke android:width="1dp" android:color="#334F8CFF" />
+          </shape>
+          FILE_EOF
+
+          cat << 'FILE_EOF' > android/app/src/main/res/layout/widget_monitor.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/widget_root"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@drawable/widget_bg"
+              android:orientation="vertical"
+              android:padding="10dp">
+
+              <TextView
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:text="手机性能监测"
+                  android:textColor="#4F8CFF"
+                  android:textSize="11sp"
+                  android:textStyle="bold" />
+
+              <TextView
+                  android:id="@+id/widget_temp"
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="2dp"
+                  android:text="🌡 温度 --°C"
+                  android:textColor="#FFFFFF"
+                  android:textSize="13sp" />
+
+              <TextView
+                  android:id="@+id/widget_cpu"
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:text="⚡ CPU -- GHz"
+                  android:textColor="#FFFFFF"
+                  android:textSize="13sp" />
+
+              <TextView
+                  android:id="@+id/widget_fps"
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:text="🎞 屏幕 -- Hz"
+                  android:textColor="#FFFFFF"
+                  android:textSize="13sp" />
+          </LinearLayout>
+          FILE_EOF
+
+          cat << 'FILE_EOF' > android/app/src/main/res/xml/phone_bench_widget_info.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="160dp"
+              android:minHeight="80dp"
+              android:updatePeriodMillis="1800000"
+              android:initialLayout="@layout/widget_monitor"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen" />
+          FILE_EOF
+
+          cat << 'FILE_EOF' > android/app/src/main/kotlin/com/example/phone_bench/MonitorUtils.kt
+          package com.example.phone_bench
+
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.hardware.display.DisplayManager
+          import android.os.BatteryManager
+          import android.os.Build
+          import android.os.PowerManager
+          import android.view.Display
+          import java.io.File
+
+          object MonitorUtils {
+              data class CpuFreq(val avgGhz: Double, val maxGhz: Double)
+
+              fun getBatteryTemp(context: Context): Double {
+                  return try {
+                      val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                      val temp = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
+                      if (temp > 0) temp / 10.0 else 0.0
+                  } catch (_: Exception) {
+                      0.0
+                  }
+              }
+
+              fun getThermalZoneTemp(): Double {
+                  var best = 0.0
+                  try {
+                      val dir = File("/sys/class/thermal")
+                      val files = dir.listFiles { f -> f.name.startsWith("thermal_zone") } ?: return 0.0
+                      for (f in files) {
+                          try {
+                              val typeFile = File(f, "type")
+                              val tempFile = File(f, "temp")
+                              if (!tempFile.exists()) continue
+                              val type = if (typeFile.exists()) typeFile.readText().trim().lowercase() else ""
+                              val raw = tempFile.readText().trim().toDoubleOrNull() ?: continue
+                              val c = when {
+                                  raw > 1000 -> raw / 1000.0
+                                  raw > 150 -> raw / 10.0
+                                  else -> raw
+                              }
+                              if (c in 15.0..115.0) {
+                                  if (type.contains("cpu") || type.contains("soc") || type.contains("tsens") ||
+                                      type.contains("ap") || type.contains("core") || type.contains("mtk") ||
+                                      type.contains("board") || type.contains("battery")) {
+                                      if (c > best) best = c
+                                  }
+                              }
+                          } catch (_: Exception) {}
+                      }
+                  } catch (_: Exception) {}
+                  return best
+              }
+
+              fun getBestTemp(context: Context): Double {
+                  val zone = getThermalZoneTemp()
+                  val bat = getBatteryTemp(context)
+                  return when {
+                      zone > 0.0 && bat > 0.0 -> if (zone > bat + 15) bat else maxOf(zone, bat)
+                      zone > 0.0 -> zone
+                      else -> bat
+                  }
+              }
+
+              fun getThermalStatus(context: Context): Int {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      return try {
+                          val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+                          pm.currentThermalStatus
+                      } catch (_: Exception) {
+                          0
+                      }
+                  }
+                  return 0
+              }
+
+              fun getCpuFreq(): CpuFreq {
+                  var sum = 0.0
+                  var max = 0.0
+                  var count = 0
+                  try {
+                      val cpuDir = File("/sys/devices/system/cpu")
+                      val cpus = cpuDir.listFiles { f -> Regex("cpu\\d+").matches(f.name) } ?: return CpuFreq(0.0, 0.0)
+                      for (cpu in cpus) {
+                          val candidates = listOf(
+                              File(cpu, "cpufreq/scaling_cur_freq"),
+                              File(cpu, "cpufreq/cpuinfo_cur_freq")
+                          )
+                          for (file in candidates) {
+                              if (file.exists() && file.canRead()) {
+                                  val khz = file.readText().trim().toLongOrNull() ?: continue
+                                  if (khz > 0) {
+                                      val ghz = khz / 1_000_000.0
+                                      sum += ghz
+                                      if (ghz > max) max = ghz
+                                      count++
+                                      break
+                                  }
+                              }
+                          }
+                      }
+                  } catch (_: Exception) {}
+                  return if (count > 0) CpuFreq(sum / count, max) else CpuFreq(0.0, 0.0)
+              }
+
+              fun getRefreshRate(context: Context): Double {
+                  return try {
+                      val dm = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+                      val display = dm.getDisplay(Display.DEFAULT_DISPLAY)
+                      display?.refreshRate?.toDouble() ?: 60.0
+                  } catch (_: Exception) {
+                      60.0
+                  }
+              }
+          }
+          FILE_EOF
+
+          cat << 'FILE_EOF' > android/app/src/main/kotlin/com/example/phone_bench/MonitorService.kt
+          package com.example.phone_bench
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.view.Choreographer
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import java.util.Locale
+
+          class MonitorService : Service() {
+              companion object {
+                  @Volatile
+                  var isRunning: Boolean = false
+                  private const val CHANNEL_ID = "phone_bench_monitor"
+                  private const val NOTIF_ID = 9527
+              }
+
+              private lateinit var windowManager: WindowManager
+              private var overlayView: View? = null
+              private var overlayText: TextView? = null
+              private lateinit var params: WindowManager.LayoutParams
+
+              private val handler = Handler(Looper.getMainLooper())
+              private val choreographer = Choreographer.getInstance()
+
+              private var frameCount = 0
+              private var lastFpsTime = 0L
+              private var measuredFps = 0.0
+
+              private val frameCallback = object : Choreographer.FrameCallback {
+                  override fun doFrame(frameTimeNanos: Long) {
+                      frameCount++
+                      if (lastFpsTime == 0L) {
+                          lastFpsTime = frameTimeNanos
+                      } else if (frameTimeNanos - lastFpsTime >= 1_000_000_000L) {
+                          val elapsed = (frameTimeNanos - lastFpsTime) / 1e9
+                          if (elapsed > 0) {
+                              measuredFps = frameCount / elapsed
+                          }
+                          frameCount = 0
+                          lastFpsTime = frameTimeNanos
+                      }
+                      choreographer.postFrameCallback(this)
+                  }
+              }
+
+              private val updateRunnable = object : Runnable {
+                  override fun run() {
+                      updateOverlayText()
+                      handler.postDelayed(this, 1000L)
+                  }
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  isRunning = true
+                  createNotificationChannel()
+                  startForegroundCompat()
+                  initOverlay()
+                  choreographer.postFrameCallback(frameCallback)
+                  handler.post(updateRunnable)
+              }
+
+              private fun createNotificationChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val channel = NotificationChannel(
+                          CHANNEL_ID,
+                          "性能监测悬浮窗",
+                          NotificationManager.IMPORTANCE_LOW
+                      )
+                      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                      nm.createNotificationChannel(channel)
+                  }
+              }
+
+              private fun startForegroundCompat() {
+                  val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      Notification.Builder(this, CHANNEL_ID)
+                  } else {
+                      @Suppress("DEPRECATION")
+                      Notification.Builder(this)
+                  }
+                  val notification = builder
+                      .setContentTitle("手机性能监测运行中")
+                      .setContentText("正在悬浮窗实时显示温度、CPU频率与帧率")
+                      .setSmallIcon(android.R.drawable.ic_menu_info_details)
+                      .setOngoing(true)
+                      .build()
+
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      startForeground(
+                          NOTIF_ID,
+                          notification,
+                          ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                      )
+                  } else {
+                      startForeground(NOTIF_ID, notification)
+                  }
+              }
+
+              private fun initOverlay() {
+                  try {
+                      windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                      val container = LinearLayout(this).apply {
+                          orientation = LinearLayout.HORIZONTAL
+                          gravity = Gravity.CENTER_VERTICAL
+                          background = GradientDrawable().apply {
+                              setColor(Color.parseColor("#DD1A1D23"))
+                              cornerRadius = 30f
+                              setStroke(2, Color.parseColor("#664F8CFF"))
+                          }
+                      }
+
+                      overlayText = TextView(this).apply {
+                          setTextColor(Color.WHITE)
+                          textSize = 12f
+                          setPadding(28, 18, 18, 18)
+                          text = "🌡 --°C  ⚡ --GHz  🎞 --FPS"
+                      }
+
+                      val closeBtn = TextView(this).apply {
+                          text = "✕"
+                          setTextColor(Color.parseColor("#FF6B6B"))
+                          textSize = 13f
+                          setPadding(18, 18, 28, 18)
+                          setOnClickListener { stopSelf() }
+                      }
+
+                      container.addView(overlayText)
+                      container.addView(closeBtn)
+
+                      val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                      } else {
+                          @Suppress("DEPRECATION")
+                          WindowManager.LayoutParams.TYPE_PHONE
+                      }
+
+                      params = WindowManager.LayoutParams(
+                          WindowManager.LayoutParams.WRAP_CONTENT,
+                          WindowManager.LayoutParams.WRAP_CONTENT,
+                          type,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                              WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                          PixelFormat.TRANSLUCENT
+                      ).apply {
+                          gravity = Gravity.TOP or Gravity.START
+                          x = 40
+                          y = 200
+                      }
+
+                      container.setOnTouchListener(object : View.OnTouchListener {
+                          private var initialX = 0
+                          private var initialY = 0
+                          private var touchX = 0f
+                          private var touchY = 0f
+                          private var moved = false
+
+                          override fun onTouch(v: View?, event: MotionEvent): Boolean {
+                              when (event.action) {
+                                  MotionEvent.ACTION_DOWN -> {
+                                      initialX = params.x
+                                      initialY = params.y
+                                      touchX = event.rawX
+                                      touchY = event.rawY
+                                      moved = false
+                                      return true
+                                  }
+                                  MotionEvent.ACTION_MOVE -> {
+                                      val dx = event.rawX - touchX
+                                      val dy = event.rawY - touchY
+                                      if (dx * dx + dy * dy > 16f) moved = true
+                                      params.x = initialX + dx.toInt()
+                                      params.y = initialY + dy.toInt()
+                                      windowManager.updateViewLayout(overlayView, params)
+                                      return true
+                                  }
+                                  MotionEvent.ACTION_UP -> {
+                                      return moved
+                                  }
+                              }
+                              return false
+                          }
+                      })
+
+                      overlayView = container
+                      windowManager.addView(container, params)
+                  } catch (_: Exception) {
+                      stopSelf()
+                  }
+              }
+
+              private fun updateOverlayText() {
+                  val temp = MonitorUtils.getBestTemp(this)
+                  val freq = MonitorUtils.getCpuFreq()
+                  val fps = if (measuredFps > 1.0) measuredFps else MonitorUtils.getRefreshRate(this)
+
+                  val text = String.format(
+                      Locale.US,
+                      "🌡 %.1f°C  ⚡ %.2fGHz  🎞 %.0fFPS",
+                      temp,
+                      freq.maxGhz,
+                      fps
+                  )
+                  overlayText?.text = text
+
+                  val intent = Intent(PhoneBenchWidgetProvider.ACTION_WIDGET_UPDATE)
+                      .setPackage(packageName)
+                  sendBroadcast(intent)
+              }
+
+              override fun onDestroy() {
+                  isRunning = false
+                  handler.removeCallbacksAndMessages(null)
+                  try {
+                      choreographer.removeFrameCallback(frameCallback)
+                  } catch (_: Exception) {}
+                  try {
+                      overlayView?.let { windowManager.removeView(it) }
+                  } catch (_: Exception) {}
+                  overlayView = null
+                  super.onDestroy()
+              }
+          }
+          FILE_EOF
+
+          cat << 'FILE_EOF' > android/app/src/main/kotlin/com/example/phone_bench/PhoneBenchWidgetProvider.kt
+          package com.example.phone_bench
+
+          import android.app.PendingIntent
+          import android.appwidget.AppWidgetManager
+          import android.appwidget.AppWidgetProvider
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.widget.RemoteViews
+          import java.util.Locale
+
+          class PhoneBenchWidgetProvider : AppWidgetProvider() {
+              companion object {
+                  const val ACTION_WIDGET_UPDATE = "com.example.phone_bench.ACTION_WIDGET_UPDATE"
+              }
+
+              override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
+                  updateWidgets(context, appWidgetManager, appWidgetIds)
+              }
+
+              override fun onReceive(context: Context, intent: Intent) {
+                  super.onReceive(context, intent)
+                  if (intent.action == ACTION_WIDGET_UPDATE) {
+                      val mgr = AppWidgetManager.getInstance(context)
+                      val ids = mgr.getAppWidgetIds(ComponentName(context, PhoneBenchWidgetProvider::class.java))
+                      updateWidgets(context, mgr, ids)
+                  }
+              }
+
+              private fun updateWidgets(context: Context, mgr: AppWidgetManager, ids: IntArray) {
+                  val temp = MonitorUtils.getBestTemp(context)
+                  val freq = MonitorUtils.getCpuFreq()
+                  val rr = MonitorUtils.getRefreshRate(context)
+
+                  for (id in ids) {
+                      val views = RemoteViews(context.packageName, R.layout.widget_monitor)
+                      views.setTextViewText(R.id.widget_temp, String.format(Locale.US, "🌡 温度 %.1f°C", temp))
+                      views.setTextViewText(R.id.widget_cpu, String.format(Locale.US, "⚡ CPU %.2f GHz", freq.maxGhz))
+                      views.setTextViewText(R.id.widget_fps, String.format(Locale.US, "🎞 屏幕 %.0f Hz", rr))
+
+                      val launch = Intent(context, MainActivity::class.java)
+                      val pi = PendingIntent.getActivity(
+                          context, 0, launch,
+                          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                      )
+                      views.setOnClickPendingIntent(R.id.widget_root, pi)
+                      mgr.updateAppWidget(id, views)
+                  }
+              }
+          }
+          FILE_EOF
+
+          cat << 'FILE_EOF' > android/app/src/main/kotlin/com/example/phone_bench/MainActivity.kt
+          package com.example.phone_bench
+
+          import android.Manifest
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.net.Uri
+          import android.os.Build
+          import android.provider.Settings
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+
+          class MainActivity : FlutterActivity() {
+              private val channelName = "phone_bench/monitor"
+
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
+                      .setMethodCallHandler { call, result ->
+                          when (call.method) {
+                              "hasOverlayPermission" -> {
+                                  result.success(Settings.canDrawOverlays(this))
+                              }
+                              "requestOverlayPermission" -> {
+                                  val intent = Intent(
+                                      Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                      Uri.parse("package:$packageName")
+                                  )
+                                  startActivity(intent)
+                                  result.success(true)
+                              }
+                              "requestNotificationPermission" -> {
+                                  if (Build.VERSION.SDK_INT >= 33) {
+                                      if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                                          requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
+                                      }
+                                  }
+                                  result.success(true)
+                              }
+                              "startOverlay" -> {
+                                  if (!Settings.canDrawOverlays(this)) {
+                                      result.success(false)
+                                  } else {
+                                      val intent = Intent(this, MonitorService::class.java)
+                                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                          startForegroundService(intent)
+                                      } else {
+                                          startService(intent)
+                                      }
+                                      result.success(true)
+                                  }
+                              }
+                              "stopOverlay" -> {
+                                  stopService(Intent(this, MonitorService::class.java))
+                                  result.success(true)
+                              }
+                              "getRealtimeMetrics" -> {
+                                  val freq = MonitorUtils.getCpuFreq()
+                                  result.success(
+                                      mapOf(
+                                          "temp" to MonitorUtils.getBestTemp(this),
+                                          "batteryTemp" to MonitorUtils.getBatteryTemp(this),
+                                          "cpuMax" to freq.maxGhz,
+                                          "cpuAvg" to freq.avgGhz,
+                                          "refreshRate" to MonitorUtils.getRefreshRate(this),
+                                          "thermalStatus" to MonitorUtils.getThermalStatus(this),
+                                          "overlayRunning" to MonitorService.isRunning
+                                      )
+                                  )
+                              }
+                              "updateWidget" -> {
+                                  val intent = Intent(PhoneBenchWidgetProvider.ACTION_WIDGET_UPDATE)
+                                      .setPackage(packageName)
+                                  sendBroadcast(intent)
+                                  result.success(true)
+                              }
+                              else -> result.notImplemented()
+                          }
+                      }
+              }
+          }
           FILE_EOF
 
           cat << 'FILE_EOF' > lib/main.dart
@@ -500,12 +1126,14 @@ jobs:
           FILE_EOF
 
           cat << 'FILE_EOF' > lib/src/ui/home_page.dart
+          import 'dart:async';
           import 'dart:convert';
           import 'dart:io';
 
           import 'package:battery_plus/battery_plus.dart';
           import 'package:device_info_plus/device_info_plus.dart';
           import 'package:flutter/material.dart';
+          import 'package:flutter/services.dart';
           import 'package:shared_preferences/shared_preferences.dart';
 
           import '../benchmark/benchmark_result.dart';
@@ -519,6 +1147,8 @@ jobs:
           }
 
           class _HomePageState extends State<HomePage> {
+            static const _channel = MethodChannel('phone_bench/monitor');
+
             final List<BenchmarkItem> _items = [];
             double _progress = 0;
             String _status = '点击开始,一键检测整机性能';
@@ -528,10 +1158,82 @@ jobs:
             String _deviceName = '正在读取设备信息…';
             String _deviceDetail = '';
 
+            Timer? _monitorTimer;
+            double _temp = 0;
+            double _batteryTemp = 0;
+            double _cpuMax = 0;
+            double _cpuAvg = 0;
+            double _refreshRate = 60;
+            int _thermalStatus = 0;
+            bool _overlayRunning = false;
+
             @override
             void initState() {
               super.initState();
               _loadDevice();
+              _fetchRealtime();
+              _monitorTimer = Timer.periodic(
+                const Duration(seconds: 1),
+                (_) => _fetchRealtime(),
+              );
+            }
+
+            @override
+            void dispose() {
+              _monitorTimer?.cancel();
+              super.dispose();
+            }
+
+            Future<void> _fetchRealtime() async {
+              try {
+                final res = await _channel.invokeMethod('getRealtimeMetrics');
+                if (res is Map && mounted) {
+                  setState(() {
+                    _temp = (res['temp'] as num?)?.toDouble() ?? 0;
+                    _batteryTemp = (res['batteryTemp'] as num?)?.toDouble() ?? 0;
+                    _cpuMax = (res['cpuMax'] as num?)?.toDouble() ?? 0;
+                    _cpuAvg = (res['cpuAvg'] as num?)?.toDouble() ?? 0;
+                    _refreshRate = (res['refreshRate'] as num?)?.toDouble() ?? 60;
+                    _thermalStatus = (res['thermalStatus'] as num?)?.toInt() ?? 0;
+                    _overlayRunning = (res['overlayRunning'] as bool?) ?? false;
+                  });
+                }
+              } catch (_) {}
+            }
+
+            Future<void> _toggleOverlay() async {
+              try {
+                if (_overlayRunning) {
+                  await _channel.invokeMethod('stopOverlay');
+                  await _fetchRealtime();
+                  return;
+                }
+
+                await _channel.invokeMethod('requestNotificationPermission');
+                final hasPerm =
+                    await _channel.invokeMethod('hasOverlayPermission') as bool? ?? false;
+
+                if (!hasPerm) {
+                  await _channel.invokeMethod('requestOverlayPermission');
+                  if (mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('请打开“显示在其他应用上层”权限，返回后再点一次开启悬浮窗'),
+                      ),
+                    );
+                  }
+                  return;
+                }
+
+                final ok =
+                    await _channel.invokeMethod('startOverlay') as bool? ?? false;
+                if (!ok && mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('开启悬浮窗失败，请检查权限')),
+                  );
+                }
+                await _fetchRealtime();
+              } catch (_) {}
             }
 
             Future<void> _loadDevice() async {
@@ -664,6 +1366,27 @@ jobs:
               return v.toStringAsFixed(2);
             }
 
+            String _thermalLabel(int s) {
+              switch (s) {
+                case 0:
+                  return '正常';
+                case 1:
+                  return '轻度';
+                case 2:
+                  return '中度';
+                case 3:
+                  return '严重';
+                case 4:
+                  return '紧急';
+                case 5:
+                  return '关机临界';
+                case 6:
+                  return '停机';
+                default:
+                  return '未知';
+              }
+            }
+
             Widget _deviceCard() {
               return Card(
                 child: Padding(
@@ -690,6 +1413,118 @@ jobs:
                             ),
                           ],
                         ),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }
+
+            Widget _metricTile(String label, String value, String sub) {
+              return Expanded(
+                child: Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF22262E),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        label,
+                        style: const TextStyle(fontSize: 11, color: Colors.grey),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        value,
+                        style: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        sub,
+                        style: const TextStyle(fontSize: 10, color: Colors.grey),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }
+
+            Widget _realtimeCard() {
+              return Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Row(
+                        children: [
+                          Icon(Icons.speed, size: 18, color: Color(0xFF4F8CFF)),
+                          SizedBox(width: 8),
+                          Text(
+                            '实时监测',
+                            style: TextStyle(fontWeight: FontWeight.bold),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          _metricTile(
+                            '温度',
+                            _temp > 0 ? '${_temp.toStringAsFixed(1)}°C' : '--',
+                            '电池 ${_batteryTemp.toStringAsFixed(1)}°C · ${_thermalLabel(_thermalStatus)}',
+                          ),
+                          const SizedBox(width: 8),
+                          _metricTile(
+                            'CPU 频率',
+                            _cpuMax > 0 ? '${_cpuMax.toStringAsFixed(2)} GHz' : '--',
+                            '平均 ${_cpuAvg.toStringAsFixed(2)} GHz',
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          _metricTile(
+                            '屏幕刷新率',
+                            '${_refreshRate.toStringAsFixed(0)} Hz',
+                            '悬浮窗实时测帧',
+                          ),
+                          const SizedBox(width: 8),
+                          _metricTile(
+                            '系统热状态',
+                            _thermalLabel(_thermalStatus),
+                            'ThermalStatus: $_thermalStatus',
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: FilledButton.tonalIcon(
+                              onPressed: _toggleOverlay,
+                              icon: Icon(
+                                _overlayRunning
+                                    ? Icons.layers_clear
+                                    : Icons.layers,
+                              ),
+                              label: Text(
+                                _overlayRunning ? '关闭悬浮窗' : '开启悬浮窗监控',
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      const Text(
+                        '桌面小组件：长按桌面空白处 → 小组件 → 找到“手机性能检测”添加',
+                        style: TextStyle(fontSize: 11, color: Colors.grey),
                       ),
                     ],
                   ),
@@ -789,6 +1624,8 @@ jobs:
                   padding: const EdgeInsets.all(16),
                   children: [
                     _deviceCard(),
+                    const SizedBox(height: 16),
+                    _realtimeCard(),
                     const SizedBox(height: 16),
                     _scoreCard(),
                     const SizedBox(height: 16),
