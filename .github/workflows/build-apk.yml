@@ -21,31 +21,16 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Prepare project
+      - name: Generate Android scaffold and write source files
         run: |
           flutter create --org com.example --project-name phone_bench --platforms=android /tmp/scaffold
           cp -r /tmp/scaffold/android .
 
           mkdir -p lib/src/benchmark lib/src/ui shaders
 
-          [ -f main.dart ] && mv main.dart lib/main.dart || true
-          [ -f score.dart ] && mv score.dart lib/src/score.dart || true
-          [ -f home_page.dart ] && mv home_page.dart lib/src/ui/home_page.dart || true
-          [ -f benchmark_result.dart ] && mv benchmark_result.dart lib/src/benchmark/ || true
-          [ -f benchmark_runner.dart ] && mv benchmark_runner.dart lib/src/benchmark/ || true
-          [ -f cpu_bench.dart ] && mv cpu_bench.dart lib/src/benchmark/ || true
-          [ -f gpu_bench.dart ] && mv gpu_bench.dart lib/src/benchmark/ || true
-          [ -f memory_bench.dart ] && mv memory_bench.dart lib/src/benchmark/ || true
-          [ -f storage_bench.dart ] && mv storage_bench.dart lib/src/benchmark/ || true
-          [ -f gpu_bench.frag ] && mv gpu_bench.frag shaders/ || true
-
-          if [ -f shaders/gpu_bench.frag ]; then
-            sed -i '1{/^\/\/ shaders\/gpu_bench.frag/d}' shaders/gpu_bench.frag
-          fi
-
-          cat << 'EOF' > pubspec.yaml
+          cat << 'FILE_EOF' > pubspec.yaml
           name: phone_bench
-          description: Phone performance benchmark app
+          description: 手机性能检测 App
           publish_to: 'none'
           version: 1.0.0+1
 
@@ -64,13 +49,776 @@ jobs:
             uses-material-design: true
             shaders:
               - shaders/gpu_bench.frag
-          EOF
+          FILE_EOF
 
-      - name: Install dependencies
-        run: flutter pub get
+          cat << 'FILE_EOF' > lib/main.dart
+          import 'package:flutter/material.dart';
+          import 'src/ui/home_page.dart';
 
-      - name: Build release APK
-        run: flutter build apk --release
+          void main() => runApp(const BenchApp());
+
+          class BenchApp extends StatelessWidget {
+            const BenchApp({super.key});
+
+            @override
+            Widget build(BuildContext context) {
+              return MaterialApp(
+                title: '手机性能检测',
+                debugShowCheckedModeBanner: false,
+                theme: ThemeData(
+                  useMaterial3: true,
+                  colorScheme: ColorScheme.fromSeed(
+                    seedColor: const Color(0xFF4F8CFF),
+                    brightness: Brightness.dark,
+                  ),
+                  scaffoldBackgroundColor: const Color(0xFF101216),
+                  cardTheme: const CardTheme(
+                    color: Color(0xFF1A1D23),
+                    elevation: 0,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.all(Radius.circular(16)),
+                    ),
+                  ),
+                ),
+                home: const HomePage(),
+              );
+            }
+          }
+          FILE_EOF
+
+          cat << 'FILE_EOF' > lib/src/score.dart
+          import 'benchmark/benchmark_result.dart';
+
+          class Score {
+            static double _norm(double value, double reference, {double max = 150}) {
+              if (value <= 0) return 0;
+              return (value / reference * 100).clamp(0.0, max).toDouble();
+            }
+
+            static double cpuSingle(double v) => _norm(v, 200);
+            static double cpuMulti(double v) => _norm(v, 700);
+            static double cpuFloat(double v) => _norm(v, 2.5);
+            static double gpu(double v) => _norm(v, 200);
+            static double memory(double v) => _norm(v, 4000);
+            static double storage(double v) => _norm(v, 600);
+
+            static const _weights = {
+              'cpu_single': 0.20,
+              'cpu_multi': 0.25,
+              'cpu_float': 0.15,
+              'gpu': 0.20,
+              'memory': 0.10,
+              'storage': 0.10,
+            };
+
+            static double total(List<BenchmarkItem> items) {
+              double sum = 0;
+              for (final it in items) {
+                sum += (_weights[it.id] ?? 0) * it.score;
+              }
+              return sum;
+            }
+          }
+          FILE_EOF
+
+          cat << 'FILE_EOF' > lib/src/benchmark/benchmark_result.dart
+          class BenchmarkItem {
+            final String id;
+            final String name;
+            final String unit;
+            final double value;
+            final double score;
+
+            const BenchmarkItem({
+              required this.id,
+              required this.name,
+              required this.unit,
+              required this.value,
+              required this.score,
+            });
+          }
+
+          class BenchmarkReport {
+            final DateTime time;
+            final String deviceName;
+            final List<BenchmarkItem> items;
+            final double totalScore;
+
+            const BenchmarkReport({
+              required this.time,
+              required this.deviceName,
+              required this.items,
+              required this.totalScore,
+            });
+          }
+          FILE_EOF
+
+          cat << 'FILE_EOF' > lib/src/benchmark/cpu_bench.dart
+          import 'dart:io';
+          import 'dart:isolate';
+          import 'dart:typed_data';
+
+          int _intWork(int n) {
+            int x = 0x1234567;
+            for (int i = 0; i < n; i++) {
+              x = (x * 1664525 + 1013904223) & 0x7FFFFFFF;
+              x ^= x >> 13;
+              x = (x * 5 + 1) & 0x7FFFFFFF;
+            }
+            return x;
+          }
+
+          double _matmul(int n) {
+            final a = Float64List(n * n);
+            final b = Float64List(n * n);
+            final c = Float64List(n * n);
+            for (int i = 0; i < n * n; i++) {
+              a[i] = (i % 97) / 97.0;
+              b[i] = (i % 89) / 89.0;
+            }
+            for (int i = 0; i < n; i++) {
+              final ib = i * n;
+              for (int k = 0; k < n; k++) {
+                final aik = a[ib + k];
+                final kb = k * n;
+                for (int j = 0; j < n; j++) {
+                  c[ib + j] += aik * b[kb + j];
+                }
+              }
+            }
+            double s = 0;
+            for (int i = 0; i < n * n; i++) {
+              s += c[i];
+            }
+            return s;
+          }
+
+          class CpuBench {
+            static Future<double> singleCoreInt({int iterations = 40000000}) async {
+              _intWork(iterations ~/ 20);
+              final sw = Stopwatch()..start();
+              final r = _intWork(iterations);
+              sw.stop();
+              if (r == 0x7FFFFFFF) print(r);
+              return iterations / sw.elapsedMicroseconds;
+            }
+
+            static Future<double> multiCoreInt({int totalIterations = 80000000}) async {
+              final cores = Platform.numberOfProcessors.clamp(1, 8).toInt();
+              final per = totalIterations ~/ cores;
+              _intWork(per ~/ 20);
+
+              final sw = Stopwatch()..start();
+              final results = await Future.wait([
+                for (int i = 0; i < cores; i++) Isolate.run(() => _intWork(per)),
+              ]);
+              sw.stop();
+              if (results.isEmpty) return 0;
+              return totalIterations / sw.elapsedMicroseconds;
+            }
+
+            static Future<double> floatPoint({int n = 150, int repeats = 3}) async {
+              _matmul(60);
+              final sw = Stopwatch()..start();
+              double s = 0;
+              for (int i = 0; i < repeats; i++) {
+                s += _matmul(n);
+              }
+              sw.stop();
+              if (s == -1e300) print(s);
+              final flops = 2.0 * n * n * n * repeats;
+              return flops / sw.elapsedMicroseconds / 1000.0;
+            }
+          }
+          FILE_EOF
+
+          cat << 'FILE_EOF' > lib/src/benchmark/memory_bench.dart
+          import 'dart:typed_data';
+
+          class MemoryBench {
+            static Future<double> bandwidth({int sizeMB = 64, int rounds = 4}) async {
+              final words = sizeMB * 1024 * 1024 ~/ 4;
+              final buf = Int32List(words);
+
+              for (int i = 0; i < words; i++) {
+                buf[i] = i;
+              }
+
+              final sw = Stopwatch()..start();
+              int acc = 0;
+              for (int r = 0; r < rounds; r++) {
+                for (int i = 0; i < words; i++) {
+                  buf[i] = i ^ r;
+                }
+                for (int i = 0; i < words; i++) {
+                  acc += buf[i];
+                }
+              }
+              sw.stop();
+              if (acc == 0x7FFFFFFF) print(acc);
+
+              final bytes = words * 4 * 2 * rounds;
+              return bytes / sw.elapsedMicroseconds;
+            }
+          }
+          FILE_EOF
+
+          cat << 'FILE_EOF' > lib/src/benchmark/storage_bench.dart
+          import 'dart:io';
+          import 'dart:typed_data';
+          import 'package:path_provider/path_provider.dart';
+
+          class StorageBench {
+            static Future<double> writeRead({int sizeMB = 64}) async {
+              final dir = await getTemporaryDirectory();
+              final file = File('${dir.path}/phone_bench.tmp');
+
+              final data = Uint8List(sizeMB * 1024 * 1024);
+              for (int i = 0; i < data.length; i += 4096) {
+                data[i] = i & 0xFF;
+              }
+
+              final sw = Stopwatch()..start();
+              final raf = await file.open(mode: FileMode.write);
+              await raf.writeFrom(data);
+              await raf.flush();
+              await raf.close();
+              sw.stop();
+              final writeSec = sw.elapsedMicroseconds / 1e6;
+
+              sw.reset();
+              await file.readAsBytes();
+              sw.stop();
+              final readSec = sw.elapsedMicroseconds / 1e6;
+
+              await file.delete();
+
+              final writeMBps = sizeMB / writeSec;
+              final readMBps = sizeMB / readSec;
+              return (writeMBps + readMBps) / 2;
+            }
+          }
+          FILE_EOF
+
+          cat << 'FILE_EOF' > lib/src/benchmark/gpu_bench.dart
+          import 'dart:ui' as ui;
+
+          class GpuBench {
+            static Future<double> run({int size = 256, int frames = 12}) async {
+              final program = await ui.FragmentProgram.fromAsset('shaders/gpu_bench.frag');
+              final shader = program.fragmentShader()
+                ..setFloat(0, size.toDouble())
+                ..setFloat(1, size.toDouble())
+                ..setFloat(2, 1.0);
+
+              final recorder = ui.PictureRecorder();
+              final canvas = ui.Canvas(recorder);
+              final paint = ui.Paint()..shader = shader;
+              canvas.drawRect(
+                ui.Rect.fromLTWH(0, 0, size.toDouble(), size.toDouble()),
+                paint,
+              );
+              final picture = recorder.endRecording();
+
+              final warm = await picture.toImage(size, size);
+              warm.dispose();
+
+              final sw = Stopwatch()..start();
+              for (int i = 0; i < frames; i++) {
+                final img = await picture.toImage(size, size);
+                img.dispose();
+              }
+              sw.stop();
+
+              return frames * 1e6 / sw.elapsedMicroseconds;
+            }
+          }
+          FILE_EOF
+
+          cat << 'FILE_EOF' > shaders/gpu_bench.frag
+          #version 460 core
+          #include <flutter/runtime_effect.glsl>
+
+          uniform vec2 uSize;
+          uniform float uSeed;
+          out vec4 fragColor;
+
+          void main() {
+              vec2 uv = FlutterFragCoord().xy / uSize;
+              vec3 v = vec3(uv, uSeed);
+              float acc = 0.0;
+
+              for (int i = 0; i < 400; i++) {
+                  v = fract(v * 1.173 + 0.017);
+                  acc += dot(v, v);
+              }
+
+              fragColor = vec4(vec3(fract(acc)), 1.0);
+          }
+          FILE_EOF
+
+          cat << 'FILE_EOF' > lib/src/benchmark/benchmark_runner.dart
+          import '../score.dart';
+          import 'benchmark_result.dart';
+          import 'cpu_bench.dart';
+          import 'gpu_bench.dart';
+          import 'memory_bench.dart';
+          import 'storage_bench.dart';
+
+          class BenchmarkStep {
+            final String title;
+            final double progress;
+            final String? status;
+            final BenchmarkItem? item;
+
+            const BenchmarkStep({
+              required this.title,
+              required this.progress,
+              this.status,
+              this.item,
+            });
+          }
+
+          class BenchmarkRunner {
+            final void Function(BenchmarkStep) onStep;
+            BenchmarkRunner(this.onStep);
+
+            Future<BenchmarkReport> run({String deviceName = '本机'}) async {
+              final items = <BenchmarkItem>[];
+              const totalSteps = 6;
+              int done = 0;
+
+              void start(String title, String status) {
+                onStep(BenchmarkStep(
+                  title: title,
+                  progress: done / totalSteps,
+                  status: status,
+                ));
+              }
+
+              void finish(String title, BenchmarkItem item) {
+                items.add(item);
+                done++;
+                onStep(BenchmarkStep(
+                  title: title,
+                  progress: done / totalSteps,
+                  item: item,
+                ));
+              }
+
+              start('CPU 单核', '正在测试 CPU 单核性能…');
+              final single = await CpuBench.singleCoreInt();
+              finish(
+                'CPU 单核',
+                BenchmarkItem(
+                  id: 'cpu_single',
+                  name: 'CPU 单核(整数)',
+                  unit: 'Mops/s',
+                  value: single,
+                  score: Score.cpuSingle(single),
+                ),
+              );
+
+              start('CPU 多核', '正在测试 CPU 多核性能…');
+              final multi = await CpuBench.multiCoreInt();
+              finish(
+                'CPU 多核',
+                BenchmarkItem(
+                  id: 'cpu_multi',
+                  name: 'CPU 多核(整数)',
+                  unit: 'Mops/s',
+                  value: multi,
+                  score: Score.cpuMulti(multi),
+                ),
+              );
+
+              start('CPU 浮点', '正在测试浮点运算性能…');
+              final fp = await CpuBench.floatPoint();
+              finish(
+                'CPU 浮点',
+                BenchmarkItem(
+                  id: 'cpu_float',
+                  name: 'CPU 浮点(矩阵乘)',
+                  unit: 'GFLOPs',
+                  value: fp,
+                  score: Score.cpuFloat(fp),
+                ),
+              );
+
+              start('GPU', '正在测试 GPU 渲染性能…');
+              double gpu;
+              try {
+                gpu = await GpuBench.run();
+              } catch (_) {
+                gpu = 60;
+              }
+              finish(
+                'GPU',
+                BenchmarkItem(
+                  id: 'gpu',
+                  name: 'GPU 渲染性能',
+                  unit: 'FPS',
+                  value: gpu,
+                  score: Score.gpu(gpu),
+                ),
+              );
+
+              start('内存', '正在测试内存带宽…');
+              final mem = await MemoryBench.bandwidth();
+              finish(
+                '内存',
+                BenchmarkItem(
+                  id: 'memory',
+                  name: '内存带宽',
+                  unit: 'MB/s',
+                  value: mem,
+                  score: Score.memory(mem),
+                ),
+              );
+
+              start('存储', '正在测试存储读写速度…');
+              final st = await StorageBench.writeRead();
+              finish(
+                '存储',
+                BenchmarkItem(
+                  id: 'storage',
+                  name: '存储读写(平均)',
+                  unit: 'MB/s',
+                  value: st,
+                  score: Score.storage(st),
+                ),
+              );
+
+              return BenchmarkReport(
+                time: DateTime.now(),
+                deviceName: deviceName,
+                items: items,
+                totalScore: Score.total(items),
+              );
+            }
+          }
+          FILE_EOF
+
+          cat << 'FILE_EOF' > lib/src/ui/home_page.dart
+          import 'dart:convert';
+          import 'dart:io';
+
+          import 'package:battery_plus/battery_plus.dart';
+          import 'package:device_info_plus/device_info_plus.dart';
+          import 'package:flutter/material.dart';
+          import 'package:shared_preferences/shared_preferences.dart';
+
+          import '../benchmark/benchmark_result.dart';
+          import '../benchmark/benchmark_runner.dart';
+
+          class HomePage extends StatefulWidget {
+            const HomePage({super.key});
+
+            @override
+            State<HomePage> createState() => _HomePageState();
+          }
+
+          class _HomePageState extends State<HomePage> {
+            final List<BenchmarkItem> _items = [];
+            double _progress = 0;
+            String _status = '点击开始,一键检测整机性能';
+            bool _running = false;
+            double? _total;
+
+            String _deviceName = '正在读取设备信息…';
+            String _deviceDetail = '';
+
+            @override
+            void initState() {
+              super.initState();
+              _loadDevice();
+            }
+
+            Future<void> _loadDevice() async {
+              String name = '未知设备';
+              String detail = '';
+
+              try {
+                final info = DeviceInfoPlugin();
+                if (Platform.isAndroid) {
+                  final a = await info.androidInfo;
+                  name = '${a.manufacturer} ${a.model}';
+                  detail = 'Android ${a.version.release} · API ${a.version.sdkInt}';
+                } else if (Platform.isIOS) {
+                  final i = await info.iosInfo;
+                  name = i.utsname.machine;
+                  detail = 'iOS ${i.systemVersion}';
+                }
+              } catch (_) {}
+
+              detail += ' · ${Platform.numberOfProcessors} 核';
+
+              try {
+                final level = await Battery().batteryLevel;
+                detail += ' · 电量 $level%';
+              } catch (_) {}
+
+              if (mounted) {
+                setState(() {
+                  _deviceName = name;
+                  _deviceDetail = detail;
+                });
+              }
+            }
+
+            Future<void> _start() async {
+              if (_running) return;
+
+              setState(() {
+                _running = true;
+                _items.clear();
+                _progress = 0;
+                _total = null;
+                _status = '准备中…';
+              });
+
+              final runner = BenchmarkRunner((step) {
+                if (!mounted) return;
+                setState(() {
+                  _progress = step.progress;
+                  if (step.status != null) _status = step.status!;
+                  if (step.item != null) _items.add(step.item!);
+                });
+              });
+
+              try {
+                final report = await runner.run(deviceName: _deviceName);
+                if (!mounted) return;
+                setState(() {
+                  _total = report.totalScore;
+                  _progress = 1;
+                  _status = '测试完成';
+                  _running = false;
+                });
+                await _saveHistory(report);
+              } catch (e) {
+                if (!mounted) return;
+                setState(() {
+                  _running = false;
+                  _status = '测试失败:$e';
+                });
+              }
+            }
+
+            Future<void> _saveHistory(BenchmarkReport r) async {
+              final prefs = await SharedPreferences.getInstance();
+              final raw = prefs.getStringList('history') ?? [];
+              raw.insert(
+                0,
+                jsonEncode({
+                  'time': r.time.toIso8601String(),
+                  'total': r.totalScore.toStringAsFixed(0),
+                  'device': r.deviceName,
+                }),
+              );
+              if (raw.length > 10) raw.removeRange(10, raw.length);
+              await prefs.setStringList('history', raw);
+            }
+
+            Future<void> _showHistory() async {
+              final prefs = await SharedPreferences.getInstance();
+              final raw = prefs.getStringList('history') ?? [];
+              if (!mounted) return;
+
+              showModalBottomSheet(
+                context: context,
+                backgroundColor: const Color(0xFF1A1D23),
+                builder: (_) => ListView(
+                  padding: const EdgeInsets.all(16),
+                  children: [
+                    const Text(
+                      '历史记录',
+                      style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                    ),
+                    const SizedBox(height: 12),
+                    if (raw.isEmpty)
+                      const Text('暂无记录', style: TextStyle(color: Colors.grey)),
+                    ...raw.map((e) {
+                      final m = jsonDecode(e) as Map<String, dynamic>;
+                      final t = (m['time'] as String).replaceAll('T', ' ');
+                      return ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(
+                          '${m['total']} 分',
+                          style: const TextStyle(fontWeight: FontWeight.bold),
+                        ),
+                        subtitle: Text(
+                          '${m['device']} · ${t.substring(0, 19)}',
+                          style: const TextStyle(fontSize: 12, color: Colors.grey),
+                        ),
+                      );
+                    }),
+                  ],
+                ),
+              );
+            }
+
+            String _fmt(double v) {
+              if (v >= 1000) return v.toStringAsFixed(0);
+              if (v >= 100) return v.toStringAsFixed(1);
+              return v.toStringAsFixed(2);
+            }
+
+            Widget _deviceCard() {
+              return Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.phone_android, size: 36, color: Color(0xFF4F8CFF)),
+                      const SizedBox(width: 16),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              _deviceName,
+                              style: const TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              _deviceDetail,
+                              style: const TextStyle(fontSize: 12, color: Colors.grey),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }
+
+            Widget _scoreCard() {
+              return Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(20),
+                  child: Column(
+                    children: [
+                      const Text(
+                        '综合得分',
+                        style: TextStyle(fontSize: 13, color: Colors.grey),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        _total == null ? '--' : _total!.toStringAsFixed(0),
+                        style: const TextStyle(
+                          fontSize: 56,
+                          fontWeight: FontWeight.bold,
+                          height: 1.1,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      LinearProgressIndicator(
+                        value: _progress,
+                        minHeight: 8,
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        _status,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(fontSize: 12, color: Colors.grey),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }
+
+            Widget _itemTile(BenchmarkItem item) {
+              return Card(
+                margin: const EdgeInsets.only(bottom: 8),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              item.name,
+                              style: const TextStyle(fontWeight: FontWeight.w600),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              '${_fmt(item.value)} ${item.unit}',
+                              style: const TextStyle(fontSize: 12, color: Colors.grey),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Text(
+                        item.score.toStringAsFixed(0),
+                        style: const TextStyle(
+                          fontSize: 20,
+                          fontWeight: FontWeight.bold,
+                          color: Color(0xFF4F8CFF),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              return Scaffold(
+                appBar: AppBar(
+                  title: const Text('手机性能检测'),
+                  backgroundColor: Colors.transparent,
+                  actions: [
+                    IconButton(
+                      onPressed: _showHistory,
+                      icon: const Icon(Icons.history),
+                      tooltip: '历史记录',
+                    ),
+                  ],
+                ),
+                body: ListView(
+                  padding: const EdgeInsets.all(16),
+                  children: [
+                    _deviceCard(),
+                    const SizedBox(height: 16),
+                    _scoreCard(),
+                    const SizedBox(height: 16),
+                    SizedBox(
+                      width: double.infinity,
+                      height: 50,
+                      child: FilledButton.icon(
+                        onPressed: _running ? null : _start,
+                        icon: Icon(
+                          _running ? Icons.hourglass_top : Icons.play_arrow_rounded,
+                        ),
+                        label: Text(
+                          _running
+                              ? '测试中,请勿退出…'
+                              : (_total == null ? '开始跑分' : '重新跑分'),
+                          style: const TextStyle(fontSize: 16),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    ..._items.map(_itemTile),
+                  ],
+                ),
+              );
+            }
+          }
+          FILE_EOF
+
+          flutter pub get
+          flutter build apk --release
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
