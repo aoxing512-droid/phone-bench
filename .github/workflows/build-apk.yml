@@ -21,10 +21,50 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Generate Android scaffold
+      - name: Prepare project
         run: |
           flutter create --org com.example --project-name phone_bench --platforms=android /tmp/scaffold
           cp -r /tmp/scaffold/android .
+
+          mkdir -p lib/src/benchmark lib/src/ui shaders
+
+          [ -f main.dart ] && mv main.dart lib/main.dart || true
+          [ -f score.dart ] && mv score.dart lib/src/score.dart || true
+          [ -f home_page.dart ] && mv home_page.dart lib/src/ui/home_page.dart || true
+          [ -f benchmark_result.dart ] && mv benchmark_result.dart lib/src/benchmark/ || true
+          [ -f benchmark_runner.dart ] && mv benchmark_runner.dart lib/src/benchmark/ || true
+          [ -f cpu_bench.dart ] && mv cpu_bench.dart lib/src/benchmark/ || true
+          [ -f gpu_bench.dart ] && mv gpu_bench.dart lib/src/benchmark/ || true
+          [ -f memory_bench.dart ] && mv memory_bench.dart lib/src/benchmark/ || true
+          [ -f storage_bench.dart ] && mv storage_bench.dart lib/src/benchmark/ || true
+          [ -f gpu_bench.frag ] && mv gpu_bench.frag shaders/ || true
+
+          if [ -f shaders/gpu_bench.frag ]; then
+            sed -i '1{/^\/\/ shaders\/gpu_bench.frag/d}' shaders/gpu_bench.frag
+          fi
+
+          cat << 'EOF' > pubspec.yaml
+          name: phone_bench
+          description: Phone performance benchmark app
+          publish_to: 'none'
+          version: 1.0.0+1
+
+          environment:
+            sdk: '>=3.0.0 <4.0.0'
+
+          dependencies:
+            flutter:
+              sdk: flutter
+            device_info_plus: ^11.1.0
+            battery_plus: ^6.1.0
+            path_provider: ^2.1.5
+            shared_preferences: ^2.3.3
+
+          flutter:
+            uses-material-design: true
+            shaders:
+              - shaders/gpu_bench.frag
+          EOF
 
       - name: Install dependencies
         run: flutter pub get
